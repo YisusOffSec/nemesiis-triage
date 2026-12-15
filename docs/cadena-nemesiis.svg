@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1200" viewBox="0 0 1200 1200" font-family="Segoe UI, Helvetica Neue, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 12 12" refX="6" refY="6" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1 L 11 6 L 1 11 z" fill="#8494A8"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 12 12" refX="6" refY="6" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1 L 11 6 L 1 11 z" fill="#C0392B"/>
+    </marker>
+    <linearGradient id="hdr" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1B4DB1"/>
+      <stop offset="100%" stop-color="#2E6FD9"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="1200" fill="#F6F8FC"/>
+  <rect x="0" y="0" width="1200" height="10" fill="url(#hdr)"/>
+
+  <!-- Titulo -->
+  <text x="60" y="108" font-size="52" font-weight="700" fill="#0F1A2B">NemesIIS: parchear no alcanza</text>
+  <text x="60" y="156" font-size="27" fill="#5A6B80">La cadena completa, del request an&#243;nimo al Domain Admin</text>
+  <line x1="60" y1="190" x2="1140" y2="190" stroke="#D9E1EC" stroke-width="2"/>
+
+  <!-- Bracket 1: lo que el parche detiene -->
+  <path d="M 150 252 L 130 252 L 130 528 L 150 528" fill="none" stroke="#1B4DB1" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text transform="translate(104,390) rotate(-90)" text-anchor="middle" font-size="22" font-weight="700" fill="#1B4DB1">EL PARCHE ACT&#218;A AQU&#205;</text>
+
+  <!-- Bracket 2: lo que el parche no revoca -->
+  <path d="M 150 602 L 130 602 L 130 1028 L 150 1028" fill="none" stroke="#C0392B" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text transform="translate(104,815) rotate(-90)" text-anchor="middle" font-size="22" font-weight="700" fill="#C0392B">EL PARCHE NO REVOCA ESTO</text>
+
+  <!-- Nodo 1 -->
+  <circle cx="232" cy="300" r="33" fill="#1B4DB1"/>
+  <text x="232" y="311" text-anchor="middle" font-size="30" font-weight="700" fill="#FFFFFF">1</text>
+  <rect x="292" y="252" width="848" height="96" rx="12" fill="#FFFFFF" stroke="#C9D5E4" stroke-width="2"/>
+  <text x="326" y="294" font-size="30" font-weight="600" fill="#0F1A2B">Una petici&#243;n HTTP. Sin credenciales.</text>
+  <text x="326" y="328" font-size="23" fill="#5A6B80">Ni login, ni usuario, ni phishing previo.</text>
+  <line x1="232" y1="348" x2="232" y2="440" stroke="#8494A8" stroke-width="3" marker-end="url(#arrow)"/>
+
+  <!-- Nodo 2 -->
+  <circle cx="232" cy="500" r="33" fill="#1B4DB1"/>
+  <text x="232" y="511" text-anchor="middle" font-size="30" font-weight="700" fill="#FFFFFF">2</text>
+  <rect x="292" y="452" width="848" height="96" rx="12" fill="#FFFFFF" stroke="#C9D5E4" stroke-width="2"/>
+  <text x="326" y="494" font-size="30" font-weight="600" fill="#0F1A2B">Ejecuci&#243;n de c&#243;digo en el proceso de IIS</text>
+  <text x="326" y="528" font-size="23" fill="#5A6B80">ASP.NET cl&#225;sico sobre .NET Framework.</text>
+  <line x1="232" y1="548" x2="232" y2="640" stroke="#C0392B" stroke-width="3" marker-end="url(#arrowRed)"/>
+
+  <!-- Nodo 3 -->
+  <circle cx="232" cy="700" r="33" fill="#C0392B"/>
+  <text x="232" y="711" text-anchor="middle" font-size="30" font-weight="700" fill="#FFFFFF">3</text>
+  <rect x="292" y="652" width="848" height="96" rx="12" fill="#FFFFFF" stroke="#E8B4AE" stroke-width="2"/>
+  <text x="326" y="694" font-size="30" font-weight="600" fill="#0F1A2B">Corre como la identidad del application pool</text>
+  <text x="326" y="728" font-size="23" fill="#5A6B80">Aqu&#237; se decide todo lo que sigue.</text>
+  <line x1="232" y1="748" x2="232" y2="840" stroke="#C0392B" stroke-width="3" marker-end="url(#arrowRed)"/>
+
+  <!-- Nodo 4 -->
+  <circle cx="232" cy="900" r="33" fill="#C0392B"/>
+  <text x="232" y="911" text-anchor="middle" font-size="30" font-weight="700" fill="#FFFFFF">4</text>
+  <rect x="292" y="852" width="848" height="96" rx="12" fill="#FFFFFF" stroke="#E8B4AE" stroke-width="2"/>
+  <text x="326" y="894" font-size="30" font-weight="600" fill="#0F1A2B">Si es cuenta de dominio: credencial v&#225;lida de AD</text>
+  <text x="326" y="928" font-size="23" fill="#5A6B80">Con SPN, adem&#225;s kerberoasteable.</text>
+  <line x1="232" y1="948" x2="232" y2="1020" stroke="#C0392B" stroke-width="3" marker-end="url(#arrowRed)"/>
+
+  <!-- Nodo 5 -->
+  <circle cx="232" cy="1070" r="33" fill="#8C1D13"/>
+  <text x="232" y="1081" text-anchor="middle" font-size="30" font-weight="700" fill="#FFFFFF">5</text>
+  <rect x="292" y="1030" width="848" height="80" rx="12" fill="#8C1D13"/>
+  <text x="326" y="1080" font-size="31" font-weight="700" fill="#FFFFFF">Movimiento lateral &#8594; Domain Admin</text>
+
+  <!-- Pie -->
+  <line x1="60" y1="1142" x2="1140" y2="1142" stroke="#D9E1EC" stroke-width="2"/>
+  <text x="60" y="1178" font-size="24" font-style="italic" fill="#0F1A2B">El parche cierra la puerta. No revoca la llave que ya se llevaron.</text>
+  <text x="1140" y="1178" text-anchor="end" font-size="22" font-weight="700" fill="#1B4DB1">CobaltHawk</text>
+</svg>
