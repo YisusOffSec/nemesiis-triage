@@ -34,7 +34,21 @@ Salida: hallazgos priorizados por severidad en consola, más CSV opcional.
 
 - PowerShell 5.1 o superior (el que viene con Windows Server).
 - Para auditar equipos remotos: WinRM habilitado y credenciales de administrador local en los destinos.
-- Para el enriquecimiento con Active Directory: una sesión en el dominio. **No requiere RSAT** — usa ADSI directamente.
+- Para el enriquecimiento con Active Directory: acceso de lectura al directorio. **No requiere RSAT** ni que el equipo esté unido al dominio — usa ADSI directamente.
+
+### Ejecutando desde fuera del dominio
+
+Este es el caso normal de una auditoría externa: el analista trabaja desde su propia máquina, que no está unida al dominio del cliente. Para eso están `-DomainCredential` y `-DomainController`:
+
+| Parámetro | Para qué |
+|---|---|
+| `-Credential` | Conexiones remotas por WinRM a los servidores auditados |
+| `-DomainCredential` | Consultas LDAP a Active Directory |
+| `-DomainController` | FQDN del dominio o de un DC concreto. Si se omite, se deduce del usuario de `-DomainCredential` (`svc@corp.local` → `corp.local`, `CORP\svc` → `CORP`) |
+
+Suelen ser la misma credencial, pero no tienen por qué serlo: podés auditar los servidores con una cuenta de administrador local y leer el directorio con otra de solo lectura.
+
+El script hace una consulta de prueba al arrancar y te dice de inmediato si llegó al directorio o no, en vez de devolver decenas de hallazgos que digan "no se pudo resolver en AD" sin explicar por qué. Si no llega, el triaje continúa igual, pero sin la parte de radio de impacto en el dominio.
 
 ## Uso
 
@@ -51,8 +65,18 @@ Salida: hallazgos priorizados por severidad en consola, más CSV opcional.
 # Sin tocar Active Directory
 .\Invoke-NemesIISTriage.ps1 -ComputerName WEB01 -SkipADLookup
 
-# Con credenciales alternativas
+# Con credenciales alternativas para WinRM
 .\Invoke-NemesIISTriage.ps1 -ComputerName WEB01 -Credential (Get-Credential)
+
+# Desde una máquina FUERA del dominio: misma credencial para WinRM y para LDAP
+$cred = Get-Credential CORP\svc_audit
+.\Invoke-NemesIISTriage.ps1 -DiscoverFromAD -Credential $cred -DomainCredential $cred
+
+# Apuntando a un controlador de dominio concreto
+.\Invoke-NemesIISTriage.ps1 -ComputerName WEB01 `
+    -Credential $cred `
+    -DomainCredential $cred `
+    -DomainController DC01.corp.local
 ```
 
 Si tu política de ejecución bloquea el script:
@@ -108,7 +132,7 @@ El orden importa:
 .\tests\Test-Analysis.ps1
 ```
 
-Ejercita la lógica de severidad con equipos sintéticos (cuentas de dominio, locales, UPN, `LocalSystem`, gMSA, prerrequisitos de IIS2Bleed, errores de recolección). No necesita IIS ni un dominio.
+21 pruebas: la lógica de severidad con equipos sintéticos (cuentas de dominio, locales, UPN, `LocalSystem`, gMSA, prerrequisitos de IIS2Bleed, errores de recolección) y la resolución de la ruta LDAP. No necesita IIS ni un dominio.
 
 ## Alcance y limitaciones conocidas
 

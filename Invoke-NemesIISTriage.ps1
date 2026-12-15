@@ -31,6 +31,16 @@
 .PARAMETER Credential
     Credenciales para las conexiones remotas (WinRM).
 
+.PARAMETER DomainCredential
+    Credenciales para las consultas a Active Directory. Necesario cuando el equipo
+    desde el que se ejecuta NO esta unido al dominio, o cuando el usuario actual no
+    tiene permiso de lectura en el directorio. Si se omite, se usa el contexto actual.
+
+.PARAMETER DomainController
+    Controlador de dominio o nombre DNS del dominio contra el que consultar
+    (por ejemplo DC01.corp.local o corp.local). Si se omite y se dio -DomainCredential,
+    se deduce del nombre de usuario de esa credencial.
+
 .EXAMPLE
     .\Invoke-NemesIISTriage.ps1
 
@@ -39,6 +49,11 @@
 
 .EXAMPLE
     .\Invoke-NemesIISTriage.ps1 -DiscoverFromAD -CsvPath .\triaje.csv
+
+.EXAMPLE
+    # Desde una maquina fuera del dominio, con credenciales de dominio
+    $cred = Get-Credential CORP\svc_audit
+    .\Invoke-NemesIISTriage.ps1 -DiscoverFromAD -Credential $cred -DomainCredential $cred
 
 .NOTES
     Autor   : CobaltHawk
@@ -54,7 +69,9 @@ param(
     [switch]$DiscoverFromAD,
     [switch]$SkipADLookup,
     [string]$CsvPath,
-    [System.Management.Automation.PSCredential]$Credential
+    [System.Management.Automation.PSCredential]$Credential,
+    [System.Management.Automation.PSCredential]$DomainCredential,
+    [string]$DomainController
 )
 
 $ErrorActionPreference = 'Stop'
@@ -314,6 +331,13 @@ $CollectScript = {
 #region ----------------------------- ENRIQUECIMIENTO AD ------------------------------
 # Resuelve la identidad de un application pool contra Active Directory via ADSI
 # (no requiere RSAT ni el modulo ActiveDirectory).
+#
+# El equipo que ejecuta esto NO necesita estar unido al dominio: con -DomainCredential
+# se hace bind explicito al directorio. Ese es el caso de uso real de una auditoria
+# externa, donde el analista trabaja desde su propia maquina.
+
+$script:AdCredential = $DomainCredential
+$script:AdServer     = $DomainController
 
 $PrivilegedGroupPatterns = @(
     'Domain Admins', 'Administradores del dominio', 'Admins\. del dominio',
@@ -326,6 +350,79 @@ $PrivilegedGroupPatterns = @(
     'Print Operators', 'Operadores de impresion',
     'DnsAdmins'
 )
+
+# --- Construccion del binding LDAP --------------------------------------------------
+
+function Get-AdLdapPath {
+    <#
+      Decide contra que ruta LDAP hacer el bind. Funcion pura y sin efectos, para
+      poder probarla sin un dominio detras.
+
+      Prioridad:
+        1. -DomainController explicito.
+        2. El dominio deducido del nombre de usuario de la credencial
+           (user@corp.local -> corp.local ; CORP\user -> CORP).
+        3. 'LDAP://' a secas, que resuelve al dominio del equipo actual y solo
+           funciona si el equipo esta unido a uno.
+    #>
+    param([string]$Server, [string]$UserName)
+
+    if ($Server) { return "LDAP://$Server" }
+    if ($UserName) {
+        if ($UserName -match '@')  { return 'LDAP://' + $UserName.Split('@')[-1] }
+        if ($UserName -match '\\') { return 'LDAP://' + $UserName.Split('\')[0] }
+    }
+    return 'LDAP://'
+}
+
+function New-AdSearcher {
+    param([string]$Filter, [string[]]$Properties, [int]$PageSize = 100)
+
+    $userName = $null
+    if ($script:AdCredential) { $userName = $script:AdCredential.UserName }
+    $path = Get-AdLdapPath -Server $script:AdServer -UserName $userName
+
+    if ($script:AdCredential) {
+        $root = New-Object System.DirectoryServices.DirectoryEntry(
+            $path,
+            $script:AdCredential.UserName,
+            $script:AdCredential.GetNetworkCredential().Password)
+        $searcher = New-Object System.DirectoryServices.DirectorySearcher($root)
+    }
+    elseif ($path -ne 'LDAP://') {
+        $root = New-Object System.DirectoryServices.DirectoryEntry($path)
+        $searcher = New-Object System.DirectoryServices.DirectorySearcher($root)
+    }
+    else {
+        # Contexto del usuario actual, equipo unido al dominio.
+        $searcher = New-Object System.DirectoryServices.DirectorySearcher
+    }
+
+    $searcher.Filter   = $Filter
+    $searcher.PageSize = $PageSize
+    if ($Properties) { $null = $searcher.PropertiesToLoad.AddRange($Properties) }
+    return $searcher
+}
+
+function Test-AdConnectivity {
+    <#
+      Una sola consulta de prueba contra el objeto del dominio. Sirve para fallar
+      con un mensaje claro al principio, en vez de devolver decenas de hallazgos
+      que digan "no se pudo resolver en AD" sin explicar por que.
+    #>
+    try {
+        $s = New-AdSearcher -Filter '(objectClass=domainDNS)' -PageSize 1 `
+                            -Properties @('distinguishedname')
+        $r = $s.FindOne()
+        if ($r -and $r.Properties.Contains('distinguishedname')) {
+            return [pscustomobject]@{ Ok = $true; Detail = [string]$r.Properties['distinguishedname'][0] }
+        }
+        return [pscustomobject]@{ Ok = $false; Detail = 'La consulta no devolvio el objeto del dominio.' }
+    }
+    catch {
+        return [pscustomobject]@{ Ok = $false; Detail = $_.Exception.Message }
+    }
+}
 
 function Get-AdIdentityFacts {
     param([string]$Account)
@@ -349,13 +446,12 @@ function Get-AdIdentityFacts {
         if ($sam -match '@')  { $sam = $sam.Split('@')[0] }
         $samEsc = $sam -replace '([\\()*])', '\$1'
 
-        $searcher = New-Object System.DirectoryServices.DirectorySearcher
-        $searcher.Filter = "(&(objectClass=user)(sAMAccountName=$samEsc))"
-        $searcher.PageSize = 1
-        $null = $searcher.PropertiesToLoad.AddRange(@(
-            'distinguishedname','memberof','serviceprincipalname','admincount',
-            'useraccountcontrol','pwdlastset','objectclass'
-        ))
+        $searcher = New-AdSearcher -PageSize 1 `
+            -Filter "(&(objectClass=user)(sAMAccountName=$samEsc))" `
+            -Properties @(
+                'distinguishedname','memberof','serviceprincipalname','admincount',
+                'useraccountcontrol','pwdlastset','objectclass'
+            )
         $found = $searcher.FindOne()
         if (-not $found) { return [pscustomobject]$facts }
 
@@ -408,10 +504,9 @@ function Get-AdIdentityFacts {
 function Get-IISServersFromAD {
     $servers = @()
     try {
-        $searcher = New-Object System.DirectoryServices.DirectorySearcher
-        $searcher.Filter   = '(&(objectCategory=computer)(operatingSystem=*Server*)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))'
-        $searcher.PageSize = 500
-        $null = $searcher.PropertiesToLoad.AddRange(@('dnshostname','name'))
+        $searcher = New-AdSearcher -PageSize 500 `
+            -Filter '(&(objectCategory=computer)(operatingSystem=*Server*)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))' `
+            -Properties @('dnshostname','name')
         foreach ($r in $searcher.FindAll()) {
             $name = $null
             if ($r.Properties.Contains('dnshostname')) { $name = [string]$r.Properties['dnshostname'][0] }
@@ -602,6 +697,30 @@ Write-Host ''
 Write-Host '  CobaltHawk | Triaje NemesIIS / IIS2Bleed' -ForegroundColor Cyan
 Write-Host '  Solo lectura. No explota ni modifica nada.' -ForegroundColor DarkGray
 Write-Host ''
+
+# --- Verificacion temprana del acceso al directorio ---
+# Mejor fallar aca con un mensaje claro que devolver 40 hallazgos que digan
+# "no se pudo resolver en AD" sin explicar el motivo.
+if ($DiscoverFromAD -or -not $SkipADLookup) {
+    $adCheck = Test-AdConnectivity
+    if ($adCheck.Ok) {
+        $via = 'con el contexto del usuario actual'
+        if ($DomainCredential) { $via = "como $($DomainCredential.UserName)" }
+        Write-Host "  [+] Active Directory accesible $via" -ForegroundColor Green
+        Write-Host "      $($adCheck.Detail)" -ForegroundColor DarkGray
+    }
+    else {
+        Write-Host '  [!] No se pudo consultar Active Directory.' -ForegroundColor Yellow
+        Write-Host "      $($adCheck.Detail)" -ForegroundColor DarkGray
+        if (-not $DomainCredential) {
+            Write-Host '      Si este equipo no esta unido al dominio, usa -DomainCredential' -ForegroundColor DarkGray
+            Write-Host '      y, si hace falta, -DomainController con el FQDN del dominio o un DC.' -ForegroundColor DarkGray
+        }
+        Write-Host '      El triaje continua, pero sin el radio de impacto en el dominio.' -ForegroundColor DarkGray
+        $SkipADLookup = $true
+    }
+    Write-Host ''
+}
 
 $targets = @()
 if ($ComputerName) { $targets += $ComputerName }

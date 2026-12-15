@@ -27,7 +27,7 @@ if ($errors -and $errors.Count -gt 0) {
     throw "El script principal tiene $($errors.Count) errores de sintaxis."
 }
 
-$wanted = @('Test-PatchState', 'New-Finding', 'Invoke-Analysis')
+$wanted = @('Test-PatchState', 'New-Finding', 'Invoke-Analysis', 'Get-AdLdapPath')
 $funcs  = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $funcs) {
     if ($wanted -contains $f.Name) {
@@ -187,6 +187,39 @@ $bad = New-FakeHost
 $bad.CollectError = 'Acceso denegado'
 $f = @(Invoke-Analysis -Data $bad -Baseline $emptyBaseline -NoAD)
 Assert-Finding 'Error de recoleccion -> info' $f 'Recoleccion' 'Info'
+
+# --- Resolucion de la ruta LDAP (equipo fuera del dominio) ---------------------------
+
+function Assert-Equal {
+    param([string]$Name, $Expected, $Actual)
+    if ($Expected -eq $Actual) {
+        $script:Pass++
+        Write-Host "  [OK]   $Name" -ForegroundColor Green
+    } else {
+        $script:Fail++
+        Write-Host "  [FAIL] $Name" -ForegroundColor Red
+        Write-Host "         esperaba '$Expected', obtuvo '$Actual'" -ForegroundColor DarkGray
+    }
+}
+
+Write-Host ''
+Write-Host '  Pruebas de Get-AdLdapPath' -ForegroundColor Cyan
+Write-Host ''
+
+Assert-Equal '-DomainController explicito tiene prioridad' `
+    'LDAP://DC01.corp.local' (Get-AdLdapPath -Server 'DC01.corp.local' -UserName 'otro@dominio.tld')
+
+Assert-Equal 'UPN -> dominio deducido' `
+    'LDAP://corp.local' (Get-AdLdapPath -Server $null -UserName 'svc_audit@corp.local')
+
+Assert-Equal 'DOMINIO\usuario -> NetBIOS deducido' `
+    'LDAP://CORP' (Get-AdLdapPath -Server $null -UserName 'CORP\svc_audit')
+
+Assert-Equal 'Sin servidor ni credencial -> contexto actual' `
+    'LDAP://' (Get-AdLdapPath -Server $null -UserName $null)
+
+Assert-Equal 'Usuario sin dominio -> contexto actual' `
+    'LDAP://' (Get-AdLdapPath -Server $null -UserName 'svc_audit')
 
 Write-Host ''
 Write-Host "  Resultado: $($script:Pass) OK, $($script:Fail) fallidas" -ForegroundColor $(if ($script:Fail -eq 0) { 'Green' } else { 'Red' })
