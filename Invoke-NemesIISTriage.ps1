@@ -57,8 +57,13 @@
 
 .NOTES
     Autor   : CobaltHawk
+    Version : 1.1.0
     Licencia: MIT
-    Requiere: PowerShell 5.1+. Para equipos remotos, WinRM habilitado.
+    Requiere: Windows PowerShell 5.1+ o PowerShell 7 (incluido Linux / Kali).
+              El enriquecimiento de Active Directory usa LDAP (System.DirectoryServices.Protocols),
+              portable a Linux: desde Kali, usar -DomainController y -DomainCredential.
+              La recoleccion de un host se ejecuta en el propio host Windows; para equipos
+              remotos, WinRM habilitado (desde Linux, remoting por SSH o un salto Windows).
 
     ANTES DE USAR EN PRODUCCION: completar la tabla $PatchBaseline con las versiones
     publicadas por Microsoft en su aviso oficial. Ver README.
@@ -75,6 +80,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# --- Deteccion de plataforma (el script corre tambien en PowerShell 7 sobre Linux/Kali) ---
+# En Windows PowerShell 5.1 la variable automatica $IsWindows no existe; ahi siempre es Windows.
+$script:IsWindowsHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+
+function Get-LocalHostName {
+    if ($env:COMPUTERNAME) { return $env:COMPUTERNAME }
+    try { return [System.Net.Dns]::GetHostName() } catch { return 'localhost' }
+}
 
 #region ----------------------------- BASELINE DE PARCHES -----------------------------
 # Version MINIMA SEGURA de cada binario, segun el aviso oficial de Microsoft.
@@ -375,53 +389,95 @@ function Get-AdLdapPath {
     return 'LDAP://'
 }
 
-function New-AdSearcher {
-    param([string]$Filter, [string[]]$Properties, [int]$PageSize = 100)
+# System.DirectoryServices.Protocols (LDAP) funciona en Windows PowerShell 5.1 y en
+# PowerShell 7 sobre Linux/Kali, a diferencia de ADSI (System.DirectoryServices), que
+# es solo Windows. Esto es lo que permite auditar el dominio desde la maquina del analista.
+try { Add-Type -AssemblyName System.DirectoryServices.Protocols -ErrorAction Stop } catch { }
 
+$script:AdConn      = $null
+$script:AdConnError = $null
+
+function New-AdConnection {
+    <#
+      Crea una conexion LDAP multiplataforma y resuelve el baseDN desde RootDSE.
+      Reutiliza Get-AdLdapPath para decidir el servidor (de ahi se quita el prefijo LDAP://).
+    #>
     $userName = $null
     if ($script:AdCredential) { $userName = $script:AdCredential.UserName }
-    $path = Get-AdLdapPath -Server $script:AdServer -UserName $userName
+    $server = (Get-AdLdapPath -Server $script:AdServer -UserName $userName) -replace '^LDAP://', ''
+    if (-not $server) {
+        # Sin servidor explicito: en un equipo Windows unido al dominio se deduce del entorno.
+        $server = $env:USERDNSDOMAIN
+    }
+    if (-not $server) {
+        throw 'No se pudo determinar un servidor LDAP. Desde Linux/Kali o un equipo fuera del dominio, usa -DomainController (FQDN del dominio o un DC) junto con -DomainCredential.'
+    }
 
+    $id = New-Object System.DirectoryServices.Protocols.LdapDirectoryIdentifier($server)
     if ($script:AdCredential) {
-        $root = New-Object System.DirectoryServices.DirectoryEntry(
-            $path,
-            $script:AdCredential.UserName,
-            $script:AdCredential.GetNetworkCredential().Password)
-        $searcher = New-Object System.DirectoryServices.DirectorySearcher($root)
+        $net  = $script:AdCredential.GetNetworkCredential()
+        $cred = New-Object System.Net.NetworkCredential($net.UserName, $net.Password, $net.Domain)
+        $conn = New-Object System.DirectoryServices.Protocols.LdapConnection($id, $cred)
+    } else {
+        $conn = New-Object System.DirectoryServices.Protocols.LdapConnection($id)
     }
-    elseif ($path -ne 'LDAP://') {
-        $root = New-Object System.DirectoryServices.DirectoryEntry($path)
-        $searcher = New-Object System.DirectoryServices.DirectorySearcher($root)
-    }
-    else {
-        # Contexto del usuario actual, equipo unido al dominio.
-        $searcher = New-Object System.DirectoryServices.DirectorySearcher
+    $conn.AuthType = [System.DirectoryServices.Protocols.AuthType]::Negotiate
+    $conn.SessionOptions.ProtocolVersion = 3
+    try { $conn.Timeout = [TimeSpan]::FromSeconds(30) } catch { }
+    $conn.Bind()
+
+    # baseDN desde RootDSE.
+    $rootReq = New-Object System.DirectoryServices.Protocols.SearchRequest(
+        $null, '(objectClass=*)', [System.DirectoryServices.Protocols.SearchScope]::Base, @('defaultNamingContext'))
+    $rootResp = $conn.SendRequest($rootReq)
+    $baseDN = $null
+    if ($rootResp.Entries.Count -gt 0 -and $rootResp.Entries[0].Attributes.Contains('defaultNamingContext')) {
+        $baseDN = [string]$rootResp.Entries[0].Attributes['defaultNamingContext'][0]
     }
 
-    $searcher.Filter   = $Filter
-    $searcher.PageSize = $PageSize
-    if ($Properties) { $null = $searcher.PropertiesToLoad.AddRange($Properties) }
-    return $searcher
+    return [pscustomobject]@{ Connection = $conn; BaseDN = $baseDN; Server = $server }
+}
+
+function Connect-Ad {
+    # Devuelve la conexion cacheada o la crea. $null si falla (motivo en $script:AdConnError).
+    if ($script:AdConn) { return $script:AdConn }
+    try { $script:AdConn = New-AdConnection; return $script:AdConn }
+    catch { $script:AdConnError = $_.Exception.Message; return $null }
+}
+
+function Invoke-AdSearch {
+    param([string]$Filter, [string[]]$Properties, [int]$PageSize = 500)
+    $conn = Connect-Ad
+    if (-not $conn) { return @() }
+    $results = @()
+    $req = New-Object System.DirectoryServices.Protocols.SearchRequest(
+        $conn.BaseDN, $Filter, [System.DirectoryServices.Protocols.SearchScope]::Subtree, $Properties)
+    $page = New-Object System.DirectoryServices.Protocols.PageResultRequestControl($PageSize)
+    $null = $req.Controls.Add($page)
+    while ($true) {
+        $resp = $conn.Connection.SendRequest($req)
+        foreach ($e in $resp.Entries) { $results += $e }
+        $prc = $resp.Controls | Where-Object { $_ -is [System.DirectoryServices.Protocols.PageResultResponseControl] } | Select-Object -First 1
+        if (-not $prc -or $prc.Cookie.Length -eq 0) { break }
+        $page.Cookie = $prc.Cookie
+    }
+    return $results
 }
 
 function Test-AdConnectivity {
     <#
-      Una sola consulta de prueba contra el objeto del dominio. Sirve para fallar
-      con un mensaje claro al principio, en vez de devolver decenas de hallazgos
-      que digan "no se pudo resolver en AD" sin explicar por que.
+      Fuerza el bind y obtiene el baseDN. Sirve para fallar con un mensaje claro al
+      principio, en vez de devolver decenas de hallazgos que digan "no se pudo
+      resolver en AD" sin explicar por que.
     #>
-    try {
-        $s = New-AdSearcher -Filter '(objectClass=domainDNS)' -PageSize 1 `
-                            -Properties @('distinguishedname')
-        $r = $s.FindOne()
-        if ($r -and $r.Properties.Contains('distinguishedname')) {
-            return [pscustomobject]@{ Ok = $true; Detail = [string]$r.Properties['distinguishedname'][0] }
-        }
-        return [pscustomobject]@{ Ok = $false; Detail = 'La consulta no devolvio el objeto del dominio.' }
+    $conn = Connect-Ad
+    if ($conn -and $conn.BaseDN) {
+        return [pscustomobject]@{ Ok = $true; Detail = $conn.BaseDN }
     }
-    catch {
-        return [pscustomobject]@{ Ok = $false; Detail = $_.Exception.Message }
+    if ($conn) {
+        return [pscustomobject]@{ Ok = $false; Detail = 'Conexion establecida pero RootDSE no devolvio defaultNamingContext.' }
     }
+    return [pscustomobject]@{ Ok = $false; Detail = $script:AdConnError }
 }
 
 function Get-AdIdentityFacts {
@@ -446,44 +502,44 @@ function Get-AdIdentityFacts {
         if ($sam -match '@')  { $sam = $sam.Split('@')[0] }
         $samEsc = $sam -replace '([\\()*])', '\$1'
 
-        $searcher = New-AdSearcher -PageSize 1 `
+        $entries = Invoke-AdSearch -PageSize 1 `
             -Filter "(&(objectClass=user)(sAMAccountName=$samEsc))" `
             -Properties @(
                 'distinguishedname','memberof','serviceprincipalname','admincount',
                 'useraccountcontrol','pwdlastset','objectclass'
             )
-        $found = $searcher.FindOne()
-        if (-not $found) { return [pscustomobject]$facts }
+        if ($entries.Count -eq 0) { return [pscustomobject]$facts }
 
-        $p = $found.Properties
+        $e = $entries[0]
+        $a = $e.Attributes
         $facts.Resolved          = $true
-        $facts.DistinguishedName = [string]$p['distinguishedname'][0]
+        $facts.DistinguishedName = $e.DistinguishedName
 
-        $classes = @($p['objectclass'])
+        $classes = if ($a.Contains('objectclass')) { @($a['objectclass'].GetValues([string])) } else { @() }
         $facts.IsGmsa = ($classes -contains 'msDS-GroupManagedServiceAccount')
 
-        if ($p.Contains('serviceprincipalname')) {
-            $facts.SpnCount = $p['serviceprincipalname'].Count
+        if ($a.Contains('serviceprincipalname')) {
+            $facts.SpnCount = $a['serviceprincipalname'].Count
         }
-        if ($p.Contains('admincount')) {
-            $facts.AdminCount = ([int]$p['admincount'][0] -eq 1)
+        if ($a.Contains('admincount')) {
+            $facts.AdminCount = ([int][string]$a['admincount'][0] -eq 1)
         }
-        if ($p.Contains('useraccountcontrol')) {
-            $uac = [int]$p['useraccountcontrol'][0]
+        if ($a.Contains('useraccountcontrol')) {
+            $uac = [int][string]$a['useraccountcontrol'][0]
             # TRUSTED_FOR_DELEGATION = 0x80000
             $facts.UnconstrainedDeleg = (($uac -band 0x80000) -ne 0)
         }
-        if ($p.Contains('pwdlastset')) {
+        if ($a.Contains('pwdlastset')) {
             try {
-                $pwdSet = [DateTime]::FromFileTimeUtc([Int64]$p['pwdlastset'][0])
+                $pwdSet = [DateTime]::FromFileTimeUtc([Int64][string]$a['pwdlastset'][0])
                 if ($pwdSet.Year -gt 1601) {
                     $facts.PasswordAgeDays = [int]((Get-Date).ToUniversalTime() - $pwdSet).TotalDays
                 }
             } catch { }
         }
-        if ($p.Contains('memberof')) {
+        if ($a.Contains('memberof')) {
             $priv = @()
-            foreach ($dn in $p['memberof']) {
+            foreach ($dn in $a['memberof'].GetValues([string])) {
                 foreach ($pat in $PrivilegedGroupPatterns) {
                     if ($dn -match "CN=$pat,") {
                         $priv += (([string]$dn).Split(',')[0] -replace '^CN=', '')
@@ -504,13 +560,13 @@ function Get-AdIdentityFacts {
 function Get-IISServersFromAD {
     $servers = @()
     try {
-        $searcher = New-AdSearcher -PageSize 500 `
+        $entries = Invoke-AdSearch -PageSize 500 `
             -Filter '(&(objectCategory=computer)(operatingSystem=*Server*)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))' `
             -Properties @('dnshostname','name')
-        foreach ($r in $searcher.FindAll()) {
+        foreach ($r in $entries) {
             $name = $null
-            if ($r.Properties.Contains('dnshostname')) { $name = [string]$r.Properties['dnshostname'][0] }
-            elseif ($r.Properties.Contains('name'))    { $name = [string]$r.Properties['name'][0] }
+            if ($r.Attributes.Contains('dnshostname')) { $name = [string]$r.Attributes['dnshostname'][0] }
+            elseif ($r.Attributes.Contains('name'))    { $name = [string]$r.Attributes['name'][0] }
             if ($name) { $servers += $name }
         }
     }
@@ -730,8 +786,9 @@ if ($DiscoverFromAD) {
     Write-Host "  [+] $($discovered.Count) servidores encontrados." -ForegroundColor Green
     $targets += $discovered
 }
-if ($targets.Count -eq 0) { $targets = @($env:COMPUTERNAME) }
+if ($targets.Count -eq 0) { $targets = @(Get-LocalHostName) }
 $targets = @($targets | Select-Object -Unique)
+$localName = Get-LocalHostName
 
 if ($null -eq $PatchBaseline['SystemWeb_v4'] -and $null -eq $PatchBaseline['HttpSys']) {
     Write-Host '  [!] $PatchBaseline sin configurar: el estado de parche se reportara como NO VERIFICADO.' -ForegroundColor Yellow
@@ -747,7 +804,13 @@ foreach ($t in $targets) {
 
     $data = $null
     try {
-        if ($t -eq $env:COMPUTERNAME -or $t -eq 'localhost' -or $t -eq '.') {
+        if ($t -eq $localName -or $t -eq 'localhost' -or $t -eq '.') {
+            if (-not $script:IsWindowsHost) {
+                $allFindings += New-Finding $t 'Info' 'Alcance' `
+                    'La recoleccion local requiere Windows (registro, IIS, CIM). Desde Linux/Kali usa -ComputerName para auditar hosts Windows remotos, o -DiscoverFromAD para el radio de impacto en el dominio.' `
+                    'Ejecutar la recoleccion en un host Windows o via remoting.'
+                continue
+            }
             $data = & $CollectScript
         }
         else {

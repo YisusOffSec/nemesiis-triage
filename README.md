@@ -32,9 +32,9 @@ Salida: hallazgos priorizados por severidad en consola, más CSV opcional.
 
 ## Requisitos
 
-- PowerShell 5.1 o superior (el que viene con Windows Server).
+- Windows PowerShell 5.1+ **o PowerShell 7** — corre también en **Linux / Kali** (ver más abajo).
 - Para auditar equipos remotos: WinRM habilitado y credenciales de administrador local en los destinos.
-- Para el enriquecimiento con Active Directory: acceso de lectura al directorio. **No requiere RSAT** ni que el equipo esté unido al dominio — usa ADSI directamente.
+- Para el enriquecimiento con Active Directory: acceso de lectura al directorio. **No requiere RSAT** ni que el equipo esté unido al dominio — usa **LDAP** directamente (`System.DirectoryServices.Protocols`), portable entre Windows y Linux.
 
 ### Ejecutando desde fuera del dominio
 
@@ -49,6 +49,24 @@ Este es el caso normal de una auditoría externa: el analista trabaja desde su p
 Suelen ser la misma credencial, pero no tienen por qué serlo: podés auditar los servidores con una cuenta de administrador local y leer el directorio con otra de solo lectura.
 
 El script hace una consulta de prueba al arrancar y te dice de inmediato si llegó al directorio o no, en vez de devolver decenas de hallazgos que digan "no se pudo resolver en AD" sin explicar por qué. Si no llega, el triaje continúa igual, pero sin la parte de radio de impacto en el dominio.
+
+### Ejecutando desde Kali / Linux
+
+El script corre en **PowerShell 7** (`pwsh`) sobre Linux. El enriquecimiento de Active Directory usa LDAP (`System.DirectoryServices.Protocols`), que es multiplataforma, así que la parte de **radio de impacto en el dominio** funciona igual desde Kali.
+
+Dos matices propios de Linux:
+
+- **Indicá el dominio con `-DomainController`** (FQDN del dominio o un DC): un equipo Linux no está unido a ningún dominio, así que no se puede deducir del entorno.
+- **La recolección de cada host (registro, IIS, CIM) es de Windows.** Desde Kali se audita a los servidores Windows de forma remota; el cliente WinRM desde Linux es limitado, así que para la recolección usá **PowerShell Remoting por SSH** o un salto Windows. El descubrimiento y el enriquecimiento de AD sí corren 100% desde Kali.
+
+```bash
+# En Kali — descubrir servidores del dominio y medir el radio de impacto en AD
+pwsh ./Invoke-NemesIISTriage.ps1 -DiscoverFromAD \
+    -DomainController dc01.corp.local \
+    -DomainCredential (Get-Credential CORP\\svc_audit)
+```
+
+Si el bind LDAP falla por autenticación desde Linux, suele ser por Kerberos/GSSAPI: tené un ticket válido (`kinit`) o apuntá a LDAPS en el DC.
 
 ## Uso
 
